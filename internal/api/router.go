@@ -43,6 +43,7 @@ func (s *Server) Router(staticFS fs.FS) http.Handler {
 	mux.Handle("GET /api/v1/links/{code}", rl("analytics", s.HandleGetLink))
 	mux.Handle("DELETE /api/v1/links/{code}", rl("write", s.HandleDeleteLink))
 	mux.Handle("GET /api/v1/links/{code}/analytics", rl("analytics", s.HandleLinkAnalytics))
+	mux.HandleFunc("GET /api/v1/meta", s.HandleMeta)
 	mux.Handle("GET /api/v1/overview", rl("analytics", s.HandleOverview))
 	mux.HandleFunc("GET /api/v1/events", s.HandleEvents)
 

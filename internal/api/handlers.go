@@ -356,6 +356,35 @@ func (s *Server) HandleLinkAnalytics(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, summary)
 }
 
+// HandleMeta returns static runtime metadata without hitting the database,
+// ensuring the GitHub link, author name, and runtime mode badges always render.
+func (s *Server) HandleMeta(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"storage_backend":    s.cfg.StorageBackend,
+		"cache_backend":      s.cfg.CacheBackend,
+		"demo_seed_active":   s.cfg.SeedDemoData,
+		"protect_demo_links": s.cfg.ProtectDemoLinks,
+		"github_url":         s.cfg.GitHubURL,
+		"author_name":        s.cfg.AuthorName,
+		"environment":        s.cfg.Environment,
+		"uptime_seconds":     int64(time.Since(s.startTime).Seconds()),
+		"rate_policies": map[string]any{
+			"create_link": map[string]any{
+				"limit":          s.writePolicy.Limit,
+				"window_seconds": int(s.writePolicy.Window.Seconds()),
+			},
+			"redirect": map[string]any{
+				"limit":          s.redirectPolicy.Limit,
+				"window_seconds": int(s.redirectPolicy.Window.Seconds()),
+			},
+			"burst_probe": map[string]any{
+				"limit":          s.probePolicy.Limit,
+				"window_seconds": int(s.probePolicy.Window.Seconds()),
+			},
+		},
+	})
+}
+
 // HandleOverview returns global dashboard KPIs, charts, top links, and runtime metrics.
 func (s *Server) HandleOverview(w http.ResponseWriter, r *http.Request) {
 	rng := r.URL.Query().Get("range")

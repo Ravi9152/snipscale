@@ -813,7 +813,22 @@
     }
   });
 
+  async function loadMeta() {
+    try {
+      const res = await fetch('/api/v1/meta');
+      if (!res.ok) return;
+      const meta = await res.json();
+      if (meta.rate_policies && meta.rate_policies.burst_probe) {
+        state.probeLimit = meta.rate_policies.burst_probe.limit;
+        state.probeWindowSec = meta.rate_policies.burst_probe.window_seconds;
+      }
+      applyRuntimeLabels(meta);
+      $('uptimeText').textContent = `Uptime ${fmtUptime(meta.uptime_seconds)}`;
+    } catch {}
+  }
+
   // Initial boot
+  loadMeta();
   loadOverview();
   loadLinks();
   refreshRLStatus();
