@@ -1,5 +1,7 @@
 # SnipScale — Scalable URL Shortener, Sliding-Window Rate Limiter & Live Analytics
 
+[![CI](https://github.com/Ravi9152/snipscale/actions/workflows/ci.yml/badge.svg)](https://github.com/Ravi9152/snipscale/actions/workflows/ci.yml)
+
 > **Live Demo:** [https://snipscale-2e5s3ywq4a-as.a.run.app](https://snipscale-2e5s3ywq4a-as.a.run.app) *(Google Cloud Run Starter Tier: `STORAGE_BACKEND=firestore` + `CACHE_BACKEND=memory`, single instance; seeded baseline demo data is clearly labeled)*
 
 Production-style URL shortening and traffic-control platform engineered in **Go 1.24**, **Redis 7**, **PostgreSQL 16**, **Firestore Enterprise**, and **GitHub Actions CI/CD**. Designed to demonstrate real-world High-Level Design (HLD), concurrency safety, caching resilience, API security, and automated DevOps pipelines.
@@ -48,7 +50,7 @@ flowchart LR
 ## Quick Start (One Command)
 
 ```bash
-git clone https://github.com/<your-username>/snipscale.git
+git clone https://github.com/Ravi9152/snipscale.git
 cd snipscale
 docker compose up --build -d
 ```
