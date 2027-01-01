@@ -353,6 +353,8 @@
       });
     } catch (err) {
       console.error(err);
+      $('linksCountSub').textContent = 'Temporarily unavailable (database quota)';
+      $('linksTableBody').innerHTML = `<tr><td colspan="5" class="empty-cell">Links temporarily unavailable while daily database quota resets. Try the Rate Limiter Lab above!</td></tr>`;
     }
   }
 

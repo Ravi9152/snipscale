@@ -4,7 +4,7 @@ import (
 	"io/fs"
 	"net/http"
 
-	"github.com/snipscale/snipscale/internal/middleware"
+	"github.com/Ravi9152/snipscale/internal/middleware"
 )
 
 // Router builds the HTTP handler tree with per-route sliding-window policies

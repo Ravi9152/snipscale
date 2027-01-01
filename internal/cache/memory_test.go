@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/snipscale/snipscale/internal/metrics"
-	"github.com/snipscale/snipscale/internal/store"
+	"github.com/Ravi9152/snipscale/internal/metrics"
+	"github.com/Ravi9152/snipscale/internal/store"
 )
 
 func TestMemoryCacheHitMissAndNegativeCaching(t *testing.T) {

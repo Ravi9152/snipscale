@@ -13,8 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/snipscale/snipscale/internal/metrics"
-	"github.com/snipscale/snipscale/internal/ratelimit"
+	"github.com/Ravi9152/snipscale/internal/metrics"
+	"github.com/Ravi9152/snipscale/internal/ratelimit"
 )
 
 type ctxKey string

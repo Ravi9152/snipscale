@@ -1,4 +1,4 @@
-module github.com/snipscale/snipscale
+module github.com/Ravi9152/snipscale
 
 go 1.25.0
 

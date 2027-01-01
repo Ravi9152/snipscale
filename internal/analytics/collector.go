@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/snipscale/snipscale/internal/metrics"
-	"github.com/snipscale/snipscale/internal/store"
+	"github.com/Ravi9152/snipscale/internal/metrics"
+	"github.com/Ravi9152/snipscale/internal/store"
 )
 
 // Broker fans out live ClickEvents to connected SSE dashboard clients.

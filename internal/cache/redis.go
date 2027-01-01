@@ -10,8 +10,8 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
 
-	"github.com/snipscale/snipscale/internal/metrics"
-	"github.com/snipscale/snipscale/internal/store"
+	"github.com/Ravi9152/snipscale/internal/metrics"
+	"github.com/Ravi9152/snipscale/internal/store"
 )
 
 const (

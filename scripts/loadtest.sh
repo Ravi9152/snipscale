@@ -6,7 +6,7 @@ echo "==> SnipScale Verification & Rate-Limit Demo against ${BASE_URL}"
 
 echo ""
 echo "1. Health & Readiness"
-curl -sS "${BASE_URL}/healthz"; echo ""
+curl -sS "${BASE_URL}/livez"; echo ""
 curl -sS "${BASE_URL}/readyz"; echo ""
 
 echo ""

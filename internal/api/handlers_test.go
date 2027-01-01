@@ -15,11 +15,11 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/snipscale/snipscale/internal/analytics"
-	"github.com/snipscale/snipscale/internal/base62"
-	"github.com/snipscale/snipscale/internal/config"
-	"github.com/snipscale/snipscale/internal/metrics"
-	"github.com/snipscale/snipscale/internal/store"
+	"github.com/Ravi9152/snipscale/internal/analytics"
+	"github.com/Ravi9152/snipscale/internal/base62"
+	"github.com/Ravi9152/snipscale/internal/config"
+	"github.com/Ravi9152/snipscale/internal/metrics"
+	"github.com/Ravi9152/snipscale/internal/store"
 )
 
 type memStore struct {

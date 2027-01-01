@@ -116,6 +116,9 @@ func Load() (*Config, error) {
 	if cfg.AnalyticsBatchSize <= 0 || cfg.AnalyticsBufferSize < cfg.AnalyticsBatchSize {
 		return nil, fmt.Errorf("ANALYTICS_BUFFER_SIZE must be >= ANALYTICS_BATCH_SIZE > 0")
 	}
+	if strings.EqualFold(cfg.Environment, "production") && cfg.IPHashSalt == "snipscale-dev-salt-change-in-prod" {
+		return nil, fmt.Errorf("IP_HASH_SALT must be explicitly configured when APP_ENV=production")
+	}
 	return cfg, nil
 }
 

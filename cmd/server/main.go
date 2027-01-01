@@ -16,14 +16,14 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
-	"github.com/snipscale/snipscale/internal/analytics"
-	"github.com/snipscale/snipscale/internal/api"
-	"github.com/snipscale/snipscale/internal/base62"
-	"github.com/snipscale/snipscale/internal/cache"
-	"github.com/snipscale/snipscale/internal/config"
-	"github.com/snipscale/snipscale/internal/metrics"
-	"github.com/snipscale/snipscale/internal/ratelimit"
-	"github.com/snipscale/snipscale/internal/store"
+	"github.com/Ravi9152/snipscale/internal/analytics"
+	"github.com/Ravi9152/snipscale/internal/api"
+	"github.com/Ravi9152/snipscale/internal/base62"
+	"github.com/Ravi9152/snipscale/internal/cache"
+	"github.com/Ravi9152/snipscale/internal/config"
+	"github.com/Ravi9152/snipscale/internal/metrics"
+	"github.com/Ravi9152/snipscale/internal/ratelimit"
+	"github.com/Ravi9152/snipscale/internal/store"
 )
 
 //go:embed web/*
