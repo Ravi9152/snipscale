@@ -165,7 +165,9 @@
     const misses = Number(rt.cache_misses || 0);
     if (hits + misses > 0) {
       $('kpiCacheHit').textContent = `${Number(rt.cache_hit_ratio || 0).toFixed(1)}%`;
-      $('kpiCacheFoot').textContent = `${fmtNum(hits)} live hits · ${fmtNum(misses)} misses (since boot)`;
+      const hitWord = hits === 1 ? 'hit' : 'hits';
+      const missWord = misses === 1 ? 'miss' : 'misses';
+      $('kpiCacheFoot').textContent = `${fmtNum(hits)} live ${hitWord} · ${fmtNum(misses)} ${missWord} (since boot)`;
     } else {
       const clicks = data.recent_clicks || [];
       const h = clicks.filter((c) => c.cache_hit).length;
@@ -196,8 +198,10 @@
       return;
     }
 
-    const maxVal = Math.max(4, ...series.map((s) => Number(s.clicks || 0)));
     const yTicks = interactive ? 4 : 2;
+    const rawMax = Math.max(yTicks, ...series.map((s) => Number(s.clicks || 0)));
+    // Round ceiling to an exact multiple of yTicks so labels are always evenly spaced integers.
+    const maxVal = Math.ceil(rawMax / yTicks) * yTicks;
     const stepX = series.length > 1 ? plotW / (series.length - 1) : plotW;
 
     let grid = '';
@@ -629,8 +633,10 @@
   $('rlBurstBtn').addEventListener('click', async () => {
     const btn = $('rlBurstBtn');
     const singleBtn = $('rlSingleBtn');
+    const resetBtn = $('rlResetBtn');
     btn.disabled = true;
     singleBtn.disabled = true;
+    resetBtn.disabled = true;
     state.rlBusy = true;
     state.rlEpoch++;
 
@@ -674,6 +680,7 @@
       state.rlBusy = false;
       btn.disabled = false;
       singleBtn.disabled = false;
+      resetBtn.disabled = false;
     }
   });
 
@@ -811,6 +818,11 @@
   loadLinks();
   refreshRLStatus();
   connectSSE();
-  setInterval(loadOverview, 15000);
-  setInterval(refreshRLStatus, 10000);
+  // SSE pushes real-time click updates; periodic polls act only as a lightweight safety net.
+  setInterval(() => {
+    if (!document.hidden) loadOverview();
+  }, 60000);
+  setInterval(() => {
+    if (!document.hidden) refreshRLStatus();
+  }, 30000);
 })();

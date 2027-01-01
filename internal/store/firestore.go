@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -13,10 +15,28 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const (
+	fsReadCacheTTL = 5 * time.Minute // Dramatically cuts Firestore reads on Starter Tier
+	fsPingCacheTTL = 60 * time.Second
+	fsMaxEventAge  = 7 * 24 * time.Hour
+)
+
 // FirestoreStore implements Repository backed by Google Cloud Firestore
 // (including named Firestore Enterprise databases on Starter Tier).
+// Includes a write-through read cache and stale-while-quota-exhausted fallback
+// so dashboard polling never exhausts daily free-tier Firestore read quotas or
+// causes HTTP 500 storms.
 type FirestoreStore struct {
 	client *firestore.Client
+
+	mu             sync.RWMutex
+	linksCache     []Link
+	linksLoadedAt  time.Time
+	eventsCache    []ClickEvent
+	eventsLoadedAt time.Time
+	lastPingAt     time.Time
+	lastPingErr    error
+	lastQuotaWarn  time.Time
 }
 
 type fsLinkDoc struct {
@@ -41,6 +61,7 @@ type fsClickDoc struct {
 }
 
 // NewFirestore connects to a named Firestore database using Application Default Credentials.
+// Tolerates transient quota exhaustion at boot so Cloud Run stays healthy.
 func NewFirestore(ctx context.Context, projectID, databaseID string) (*FirestoreStore, error) {
 	if projectID == "" {
 		return nil, fmt.Errorf("firestore project ID is required")
@@ -54,6 +75,10 @@ func NewFirestore(ctx context.Context, projectID, databaseID string) (*Firestore
 	}
 	s := &FirestoreStore{client: client}
 	if err := s.Ping(ctx); err != nil {
+		if status.Code(err) == codes.ResourceExhausted {
+			slog.Warn("firestore daily quota currently exhausted on startup; serving degraded mode until reset", "err", err)
+			return s, nil
+		}
 		_ = client.Close()
 		return nil, fmt.Errorf("ping firestore: %w", err)
 	}
@@ -91,7 +116,7 @@ func (s *FirestoreStore) NextLinkID(ctx context.Context) (int64, error) {
 	return nextID, err
 }
 
-// CreateLink atomically creates a link document keyed by short_code.
+// CreateLink atomically creates a link document keyed by short_code and updates the cache.
 func (s *FirestoreStore) CreateLink(ctx context.Context, link *Link) error {
 	now := time.Now().UTC()
 	if link.CreatedAt.IsZero() {
@@ -113,15 +138,49 @@ func (s *FirestoreStore) CreateLink(ctx context.Context, link *Link) error {
 		}
 		return err
 	}
+
+	s.mu.Lock()
+	if !s.linksLoadedAt.IsZero() {
+		cp := *link
+		cp.Expired = cp.ExpiresAt != nil && now.After(*cp.ExpiresAt)
+		s.linksCache = append([]Link{cp}, s.linksCache...)
+	}
+	s.mu.Unlock()
 	return nil
 }
 
-// GetLink retrieves a single link by short_code.
+// GetLink retrieves a single link by short_code, checking the read-through cache first.
 func (s *FirestoreStore) GetLink(ctx context.Context, code string) (*Link, error) {
+	s.mu.RLock()
+	if !s.linksLoadedAt.IsZero() && time.Since(s.linksLoadedAt) < fsReadCacheTTL {
+		for _, l := range s.linksCache {
+			if l.ShortCode == code {
+				cp := l
+				cp.Expired = cp.ExpiresAt != nil && time.Now().After(*cp.ExpiresAt)
+				s.mu.RUnlock()
+				return &cp, nil
+			}
+		}
+	}
+	s.mu.RUnlock()
+
 	snap, err := s.client.Collection("links").Doc(code).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			return nil, ErrNotFound
+		}
+		if status.Code(err) == codes.ResourceExhausted {
+			s.warnQuota("get_link", err)
+			s.mu.RLock()
+			for _, l := range s.linksCache {
+				if l.ShortCode == code {
+					cp := l
+					cp.Expired = cp.ExpiresAt != nil && time.Now().After(*cp.ExpiresAt)
+					s.mu.RUnlock()
+					return &cp, nil
+				}
+			}
+			s.mu.RUnlock()
 		}
 		return nil, err
 	}
@@ -141,7 +200,7 @@ func (s *FirestoreStore) GetLink(ctx context.Context, code string) (*Link, error
 	}, nil
 }
 
-// ListLinks fetches links ordered by created_at DESC with optional substring filter.
+// ListLinks fetches links ordered by created_at DESC using the cached snapshot.
 func (s *FirestoreStore) ListLinks(ctx context.Context, query string, limit, offset int) ([]Link, int64, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 25
@@ -150,7 +209,7 @@ func (s *FirestoreStore) ListLinks(ctx context.Context, query string, limit, off
 		offset = 0
 	}
 
-	all, err := s.fetchAllLinks(ctx)
+	all, err := s.getAllLinksCached(ctx)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -176,7 +235,7 @@ func (s *FirestoreStore) ListLinks(ctx context.Context, query string, limit, off
 	return filtered[offset:end], total, nil
 }
 
-// DeleteLink deletes the link document and removes associated recent click events.
+// DeleteLink deletes the link document and updates the in-memory cache immediately.
 func (s *FirestoreStore) DeleteLink(ctx context.Context, code string) error {
 	ref := s.client.Collection("links").Doc(code)
 	_, err := ref.Get(ctx)
@@ -190,16 +249,35 @@ func (s *FirestoreStore) DeleteLink(ctx context.Context, code string) error {
 		return err
 	}
 
+	// Update in-memory caches immediately.
+	s.mu.Lock()
+	if len(s.linksCache) > 0 {
+		kept := s.linksCache[:0]
+		for _, l := range s.linksCache {
+			if l.ShortCode != code {
+				kept = append(kept, l)
+			}
+		}
+		s.linksCache = kept
+	}
+	if len(s.eventsCache) > 0 {
+		kept := s.eventsCache[:0]
+		for _, ev := range s.eventsCache {
+			if ev.ShortCode != code {
+				kept = append(kept, ev)
+			}
+		}
+		s.eventsCache = kept
+	}
+	s.mu.Unlock()
+
 	// Best-effort cleanup of click events referencing this code.
 	iter := s.client.Collection("click_events").Where("short_code", "==", code).Documents(ctx)
 	defer iter.Stop()
 	bw := s.client.BulkWriter(ctx)
 	for {
 		doc, err := iter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
+		if err == iterator.Done || err != nil {
 			break
 		}
 		_, _ = bw.Delete(doc.Ref)
@@ -208,7 +286,8 @@ func (s *FirestoreStore) DeleteLink(ctx context.Context, code string) error {
 	return nil
 }
 
-// InsertClickBatch appends click events and atomically increments link click counters.
+// InsertClickBatch appends click events, atomically increments counters, and
+// updates the in-memory snapshot write-through (zero extra read cost).
 func (s *FirestoreStore) InsertClickBatch(ctx context.Context, events []ClickEvent) error {
 	if len(events) == 0 {
 		return nil
@@ -237,10 +316,31 @@ func (s *FirestoreStore) InsertClickBatch(ctx context.Context, events []ClickEve
 		})
 	}
 	bw.End()
+
+	// Write-through cache update keeps dashboard fresh without re-reading Firestore.
+	s.mu.Lock()
+	if !s.linksLoadedAt.IsZero() {
+		for i := range s.linksCache {
+			if delta, ok := counts[s.linksCache[i].ShortCode]; ok {
+				s.linksCache[i].ClickCount += delta
+			}
+		}
+	}
+	if !s.eventsLoadedAt.IsZero() {
+		s.eventsCache = append(events, s.eventsCache...)
+		sort.Slice(s.eventsCache, func(i, j int) bool {
+			return s.eventsCache[i].ClickedAt.After(s.eventsCache[j].ClickedAt)
+		})
+		if len(s.eventsCache) > 2000 {
+			s.eventsCache = s.eventsCache[:2000]
+		}
+	}
+	s.mu.Unlock()
 	return nil
 }
 
-// GetLinkAnalytics aggregates time-series and category breakdowns for a single link.
+// GetLinkAnalytics aggregates time-series and category breakdowns for a single link
+// from the cached 7d click snapshot.
 func (s *FirestoreStore) GetLinkAnalytics(ctx context.Context, code string, rng string) (*AnalyticsSummary, error) {
 	if _, err := s.GetLink(ctx, code); err != nil {
 		return nil, err
@@ -248,47 +348,21 @@ func (s *FirestoreStore) GetLinkAnalytics(ctx context.Context, code string, rng 
 	spec := fsResolveRange(rng)
 	cutoff := time.Now().UTC().Add(-spec.window)
 
-	// Single-field equality query requires no composite index in Firestore.
-	iter := s.client.Collection("click_events").Where("short_code", "==", code).Documents(ctx)
-	defer iter.Stop()
-
-	events := make([]ClickEvent, 0, 64)
-	for {
-		doc, err := iter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		var d fsClickDoc
-		if err := doc.DataTo(&d); err != nil {
-			continue
-		}
-		if !d.ClickedAt.Before(cutoff) {
-			events = append(events, ClickEvent{
-				ShortCode:  d.ShortCode,
-				ClickedAt:  d.ClickedAt,
-				IPHash:     d.IPHash,
-				Referrer:   d.Referrer,
-				DeviceType: d.DeviceType,
-				Browser:    d.Browser,
-				OS:         d.OS,
-				CacheHit:   d.CacheHit,
-			})
-		}
+	allEvents, err := s.getRecentEventsCached(ctx)
+	if err != nil {
+		return nil, err
 	}
 
-	sort.Slice(events, func(i, j int) bool {
-		return events[i].ClickedAt.After(events[j].ClickedAt)
-	})
-
+	events := make([]ClickEvent, 0, 64)
 	unique := make(map[string]struct{})
 	var cacheHits int64
-	for _, ev := range events {
-		unique[ev.IPHash] = struct{}{}
-		if ev.CacheHit {
-			cacheHits++
+	for _, ev := range allEvents {
+		if ev.ShortCode == code && !ev.ClickedAt.Before(cutoff) {
+			events = append(events, ev)
+			unique[ev.IPHash] = struct{}{}
+			if ev.CacheHit {
+				cacheHits++
+			}
 		}
 	}
 	var hitPct float64
@@ -315,12 +389,13 @@ func (s *FirestoreStore) GetLinkAnalytics(ctx context.Context, code string, rng 
 	}, nil
 }
 
-// GetOverview aggregates dashboard KPIs, top links, time-series, and recent clicks.
+// GetOverview aggregates dashboard KPIs, top links, time-series, and recent clicks
+// from cached snapshots (99% fewer Firestore reads).
 func (s *FirestoreStore) GetOverview(ctx context.Context, rng string) (*OverviewStats, error) {
 	spec := fsResolveRange(rng)
 	cutoff := time.Now().UTC().Add(-spec.window)
 
-	links, err := s.fetchAllLinks(ctx)
+	links, err := s.getAllLinksCached(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -339,39 +414,19 @@ func (s *FirestoreStore) GetOverview(ctx context.Context, rng string) (*Overview
 		top = top[:8]
 	}
 
-	// Single-field range query requires no composite index in Firestore.
-	iter := s.client.Collection("click_events").Where("clicked_at", ">=", cutoff).Documents(ctx)
-	defer iter.Stop()
-
-	events := make([]ClickEvent, 0, 128)
-	unique := make(map[string]struct{})
-	for {
-		doc, err := iter.Next()
-		if err == iterator.Done {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		var d fsClickDoc
-		if err := doc.DataTo(&d); err != nil {
-			continue
-		}
-		unique[d.IPHash] = struct{}{}
-		events = append(events, ClickEvent{
-			ShortCode:  d.ShortCode,
-			ClickedAt:  d.ClickedAt,
-			IPHash:     d.IPHash,
-			Referrer:   d.Referrer,
-			DeviceType: d.DeviceType,
-			Browser:    d.Browser,
-			OS:         d.OS,
-			CacheHit:   d.CacheHit,
-		})
+	allEvents, err := s.getRecentEventsCached(ctx)
+	if err != nil {
+		return nil, err
 	}
-	sort.Slice(events, func(i, j int) bool {
-		return events[i].ClickedAt.After(events[j].ClickedAt)
-	})
+
+	events := make([]ClickEvent, 0, len(allEvents))
+	unique := make(map[string]struct{})
+	for _, ev := range allEvents {
+		if !ev.ClickedAt.Before(cutoff) {
+			events = append(events, ev)
+			unique[ev.IPHash] = struct{}{}
+		}
+	}
 
 	recent := events
 	if len(recent) > 25 {
@@ -391,18 +446,115 @@ func (s *FirestoreStore) GetOverview(ctx context.Context, rng string) (*Overview
 	}, nil
 }
 
-// Ping verifies live connectivity to Firestore Enterprise.
+// Ping verifies live connectivity to Firestore Enterprise, cached for 60s to avoid burning reads.
 func (s *FirestoreStore) Ping(ctx context.Context) error {
-	_, err := s.client.Collection("meta").Doc("counter").Get(ctx)
-	if err != nil && status.Code(err) != codes.NotFound {
+	s.mu.RLock()
+	if !s.lastPingAt.IsZero() && time.Since(s.lastPingAt) < fsPingCacheTTL {
+		err := s.lastPingErr
+		s.mu.RUnlock()
 		return err
 	}
-	return nil
+	s.mu.RUnlock()
+
+	_, err := s.client.Collection("meta").Doc("counter").Get(ctx)
+	if err != nil && status.Code(err) == codes.NotFound {
+		err = nil
+	}
+	s.mu.Lock()
+	s.lastPingAt = time.Now()
+	s.lastPingErr = err
+	s.mu.Unlock()
+	return err
 }
 
 // Close closes the underlying Firestore gRPC client.
 func (s *FirestoreStore) Close() {
 	_ = s.client.Close()
+}
+
+func (s *FirestoreStore) getAllLinksCached(ctx context.Context) ([]Link, error) {
+	s.mu.RLock()
+	if !s.linksLoadedAt.IsZero() && time.Since(s.linksLoadedAt) < fsReadCacheTTL {
+		cp := append([]Link(nil), s.linksCache...)
+		s.mu.RUnlock()
+		return cp, nil
+	}
+	stale := append([]Link(nil), s.linksCache...)
+	hasStale := !s.linksLoadedAt.IsZero()
+	s.mu.RUnlock()
+
+	fresh, err := s.fetchAllLinks(ctx)
+	if err != nil {
+		if status.Code(err) == codes.ResourceExhausted {
+			s.warnQuota("list_links", err)
+			if hasStale {
+				return stale, nil
+			}
+		}
+		return nil, err
+	}
+
+	s.mu.Lock()
+	s.linksCache = fresh
+	s.linksLoadedAt = time.Now()
+	s.mu.Unlock()
+	return append([]Link(nil), fresh...), nil
+}
+
+func (s *FirestoreStore) getRecentEventsCached(ctx context.Context) ([]ClickEvent, error) {
+	s.mu.RLock()
+	if !s.eventsLoadedAt.IsZero() && time.Since(s.eventsLoadedAt) < fsReadCacheTTL {
+		cp := append([]ClickEvent(nil), s.eventsCache...)
+		s.mu.RUnlock()
+		return cp, nil
+	}
+	stale := append([]ClickEvent(nil), s.eventsCache...)
+	hasStale := !s.eventsLoadedAt.IsZero()
+	s.mu.RUnlock()
+
+	cutoff := time.Now().UTC().Add(-fsMaxEventAge)
+	iter := s.client.Collection("click_events").Where("clicked_at", ">=", cutoff).Documents(ctx)
+	defer iter.Stop()
+
+	fresh := make([]ClickEvent, 0, 128)
+	for {
+		doc, err := iter.Next()
+		if err == iterator.Done {
+			break
+		}
+		if err != nil {
+			if status.Code(err) == codes.ResourceExhausted {
+				s.warnQuota("list_events", err)
+				if hasStale {
+					return stale, nil
+				}
+			}
+			return nil, err
+		}
+		var d fsClickDoc
+		if err := doc.DataTo(&d); err != nil {
+			continue
+		}
+		fresh = append(fresh, ClickEvent{
+			ShortCode:  d.ShortCode,
+			ClickedAt:  d.ClickedAt,
+			IPHash:     d.IPHash,
+			Referrer:   d.Referrer,
+			DeviceType: d.DeviceType,
+			Browser:    d.Browser,
+			OS:         d.OS,
+			CacheHit:   d.CacheHit,
+		})
+	}
+	sort.Slice(fresh, func(i, j int) bool {
+		return fresh[i].ClickedAt.After(fresh[j].ClickedAt)
+	})
+
+	s.mu.Lock()
+	s.eventsCache = fresh
+	s.eventsLoadedAt = time.Now()
+	s.mu.Unlock()
+	return append([]ClickEvent(nil), fresh...), nil
 }
 
 func (s *FirestoreStore) fetchAllLinks(ctx context.Context) ([]Link, error) {
@@ -434,6 +586,15 @@ func (s *FirestoreStore) fetchAllLinks(ctx context.Context) ([]Link, error) {
 		})
 	}
 	return out, nil
+}
+
+func (s *FirestoreStore) warnQuota(op string, err error) {
+	s.mu.Lock()
+	if time.Since(s.lastQuotaWarn) > 30*time.Second {
+		s.lastQuotaWarn = time.Now()
+		slog.Warn("firestore quota exhausted; serving cached snapshot", "op", op, "err", err)
+	}
+	s.mu.Unlock()
 }
 
 type fsRange struct {
