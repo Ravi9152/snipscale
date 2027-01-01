@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SnipScale — URL Shortener, Sliding-Window Rate Limiter &amp; Live Analytics</title>
-  <meta name="description" content="Production-grade URL shortener powered by Go, collision-free Feistel Base62 encoding, Redis cache-aside, atomic Lua sliding-window rate limiting, PostgreSQL, and real-time SSE click analytics." />
+  <meta name="description" content="Production-grade URL shortener powered by Go, collision-free Feistel Base62 encoding, cache-aside with negative caching and singleflight, sliding-window rate limiting, and real-time SSE click analytics." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -26,6 +26,7 @@
         <a href="#rate-limiter">Rate Limiter</a>
         <a href="#links">Links</a>
         <a href="#live-feed">Live Feed</a>
+        <button type="button" class="nav-btn" id="openArchBtn">Architecture</button>
       </nav>
 
       <div class="topbar-meta">
@@ -33,8 +34,25 @@
           <span class="status-dot" id="sseDot"></span>
           <span id="sseLabel">Connecting</span>
         </span>
-        <a href="/metrics" target="_blank" rel="noopener" class="meta-link" id="metricsLink">/metrics</a>
+        <a href="#" target="_blank" rel="noopener" class="meta-link hidden" id="githubLink">GitHub</a>
+        <a href="/metrics" target="_blank" rel="noopener" class="meta-link hide-xs" id="metricsLink">/metrics</a>
+        <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mobileNav">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7"/>
+            <line x1="4" y1="12" x2="20" y2="12"/>
+            <line x1="4" y1="17" x2="20" y2="17"/>
+          </svg>
+        </button>
       </div>
+    </div>
+
+    <div class="mobile-nav hidden" id="mobileNav" aria-label="Mobile Navigation">
+      <a href="#overview" class="mobile-nav-link">Overview</a>
+      <a href="#rate-limiter" class="mobile-nav-link">Rate Limiter</a>
+      <a href="#links" class="mobile-nav-link">Links</a>
+      <a href="#live-feed" class="mobile-nav-link">Live Feed</a>
+      <button type="button" class="mobile-nav-link mobile-nav-action" id="openArchMobileBtn">Architecture &amp; Docs</button>
+      <a href="/metrics" target="_blank" rel="noopener" class="mobile-nav-link">Prometheus /metrics</a>
     </div>
   </header>
 
@@ -44,8 +62,13 @@
       <div class="hero-copy">
         <h1 id="hero-title">Shorten links at scale, throttle bursts atomically.</h1>
         <p class="hero-sub">
-          Feistel-permuted Base62 codes with Redis cache-aside, Lua sliding-window rate limiting, and real-time PostgreSQL click analytics.
+          Feistel-permuted Base62 codes with cache-aside protection, sliding-window rate limiting, and real-time click analytics.
         </p>
+        <div class="runtime-strip" id="runtimeStrip">
+          <span class="runtime-badge" id="backendModeBadge">Detecting runtime mode…</span>
+          <span class="runtime-badge badge-subtle hidden" id="demoSeedBadge">Includes seeded demo data</span>
+          <button type="button" class="runtime-link" id="openArchHeroBtn">View HLD &amp; Backend Modes →</button>
+        </div>
       </div>
 
       <form class="shorten-panel" id="shortenForm" novalidate>
@@ -117,13 +140,13 @@
         <span class="kpi-foot" id="kpiLinksFoot">Feistel 40-bit space (1.1T IDs)</span>
       </article>
       <article class="surface kpi-card">
-        <span class="kpi-label">Redis Cache Hit Rate</span>
+        <span class="kpi-label" id="kpiCacheLabel">Cache Hit Rate</span>
         <strong class="kpi-value" id="kpiCacheHit">—</strong>
         <span class="kpi-foot" id="kpiCacheFoot">0 hits · 0 misses</span>
       </article>
       <article class="surface kpi-card">
         <span class="kpi-label">HTTP 429 Throttled</span>
-        <strong class="kpi-value kpi-warn" id="kpiBlocked">—</strong>
+        <strong class="kpi-value" id="kpiBlocked">—</strong>
         <span class="kpi-foot" id="kpiLatencyFoot">Avg latency — ms</span>
       </article>
     </section>
@@ -134,7 +157,7 @@
         <div class="panel-head">
           <div>
             <h2>Click Traffic</h2>
-            <p class="panel-sub">Aggregated from PostgreSQL <code>click_events</code></p>
+            <p class="panel-sub" id="chartSubLabel">Aggregated from <code>click_events</code></p>
           </div>
           <div class="segmented" role="group" aria-label="Time range">
             <button type="button" class="seg-btn" data-range="1h" id="range1h">1h</button>
@@ -164,18 +187,18 @@
       </article>
     </section>
 
-    <!-- Interactive Redis Sliding-Window Rate Limiter Lab -->
+    <!-- Interactive Sliding-Window Rate Limiter Lab -->
     <section id="rate-limiter" class="surface rl-panel" aria-labelledby="rl-title">
       <div class="panel-head">
         <div>
           <h2 id="rl-title">Sliding-Window Rate Limiter Lab</h2>
-          <p class="panel-sub">
-            Atomic Redis Lua script (<code>ZREMRANGEBYSCORE</code> → <code>ZCARD</code> → <code>ZADD</code>) using Redis server <code>TIME</code>. Demo quota: <strong id="rlQuotaSpec">10 req / 15s</strong>.
+          <p class="panel-sub" id="rlSubDesc">
+            Atomic sliding-window log limiter. Demo quota: <strong id="rlQuotaSpec">10 req / 15s</strong>.
           </p>
         </div>
         <div class="rl-actions">
           <button type="button" class="btn btn-secondary btn-sm" id="rlSingleBtn">Send 1</button>
-          <button type="button" class="btn btn-primary btn-sm" id="rlBurstBtn">Run 15-Req Burst</button>
+          <button type="button" class="btn btn-primary btn-sm" id="rlBurstBtn">Parallel 15-Req Burst</button>
           <button type="button" class="btn btn-ghost btn-sm" id="rlResetBtn">Reset</button>
         </div>
       </div>
@@ -188,7 +211,7 @@
       </div>
 
       <div class="rl-cells" id="rlCells" aria-live="polite">
-        <span class="rl-empty">Click &ldquo;Run 15-Req Burst&rdquo; to observe live HTTP 200 → 429 throttling and <code>Retry-After</code> headers.</span>
+        <span class="rl-empty">Click &ldquo;Parallel 15-Req Burst&rdquo; to fire 15 concurrent requests simultaneously and verify exact <code>200 → 429</code> throttling.</span>
       </div>
 
       <div class="rl-summary hidden" id="rlSummary"></div>
@@ -216,7 +239,7 @@
                 <th>Destination</th>
                 <th>Type</th>
                 <th class="num">Clicks</th>
-                <th>Actions</th>
+                <th class="actions-col">Actions</th>
               </tr>
             </thead>
             <tbody id="linksTableBody">
@@ -255,15 +278,15 @@
     <div class="drawer-kpis">
       <div>
         <span class="kpi-label">Clicks (24h)</span>
-        <strong class="mono" id="drawerClicks">0</strong>
+        <strong class="mono" id="drawerClicks">—</strong>
       </div>
       <div>
         <span class="kpi-label">Unique Visitors</span>
-        <strong class="mono" id="drawerUnique">0</strong>
+        <strong class="mono" id="drawerUnique">—</strong>
       </div>
       <div>
         <span class="kpi-label">Cache Hit %</span>
-        <strong class="mono" id="drawerCache">0%</strong>
+        <strong class="mono" id="drawerCache">—</strong>
       </div>
     </div>
     <div class="drawer-section">
@@ -280,11 +303,97 @@
     </div>
   </aside>
 
+  <!-- Architecture & HLD Modal Drawer -->
+  <div class="drawer-backdrop hidden" id="archBackdrop"></div>
+  <aside class="drawer drawer-wide hidden" id="archDrawer" role="dialog" aria-modal="true" aria-labelledby="archTitle">
+    <div class="drawer-head">
+      <div>
+        <span class="kpi-label">System Design &amp; Transparency</span>
+        <h2 id="archTitle">SnipScale Architecture</h2>
+      </div>
+      <button type="button" class="btn btn-ghost btn-sm" id="closeArchBtn" aria-label="Close architecture drawer">Close</button>
+    </div>
+
+    <div class="arch-callout" id="archRuntimeCallout">
+      Loading active backend configuration…
+    </div>
+
+    <div class="drawer-section">
+      <h3>Request &amp; Analytics Flow</h3>
+      <div class="arch-diagram" role="img" aria-label="SnipScale high-level architecture diagram">
+        <div class="arch-node">Client / Browser</div>
+        <div class="arch-arrow">→</div>
+        <div class="arch-node">Go 1.24 API<br /><small>Security · CORS · Logs</small></div>
+        <div class="arch-arrow">→</div>
+        <div class="arch-node accent">Sliding-Window Limiter<br /><small>Redis Lua / Mutex Log</small></div>
+        <div class="arch-arrow">→</div>
+        <div class="arch-node">Cache-Aside + Singleflight<br /><small>Redis / Memory (±10% jitter)</small></div>
+        <div class="arch-arrow">→</div>
+        <div class="arch-node">Persistence<br /><small>PostgreSQL 16 / Firestore</small></div>
+      </div>
+    </div>
+
+    <div class="drawer-section">
+      <h3>Core Engineering Highlights</h3>
+      <ul class="arch-list">
+        <li><strong>Feistel + Base62 Codec:</strong> 4-round balanced Feistel bijection over a 40-bit sequence (<code>1.1T</code> unique IDs → 7-char non-sequential codes, benchmarked at <code>88.4 ns/op</code>).</li>
+        <li><strong>Cache Resilience:</strong> Negative caching (30s sentinel), <code>±10%</code> TTL jitter, and <code>singleflight</code> coalescing against penetration, avalanche, and stampede.</li>
+        <li><strong>Atomic Rate Limiting:</strong> Redis Lua script using server <code>TIME</code> + unique sorted-set members (multi-replica safe) and an interface-swappable in-memory sliding-window log for single-instance free tier.</li>
+        <li><strong>Non-Blocking Telemetry:</strong> Redirect path writes to a bounded Go channel drained by background batch workers + SSE live pub/sub broker; Prometheus metrics live at <a href="/metrics" target="_blank" rel="noopener"><code>/metrics</code></a>.</li>
+      </ul>
+    </div>
+
+    <div class="drawer-section">
+      <h3>Dual-Mode Stack</h3>
+      <div class="arch-modes">
+        <div class="mode-card">
+          <strong>Live Cloud Run Starter Tier (\$0)</strong>
+          <p><code>STORAGE_BACKEND=firestore</code> + <code>CACHE_BACKEND=memory</code> (single-instance). Runs at zero billing with locked-down Firestore rules.</p>
+        </div>
+        <div class="mode-card">
+          <strong>Docker Compose / Multi-Replica</strong>
+          <p><code>STORAGE_BACKEND=postgres</code> + <code>CACHE_BACKEND=redis</code>. Full PostgreSQL 16 + Redis 7 Lua + GitHub Actions CI/CD (Trivy scan + race tests).</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="drawer-section">
+      <h3>Operational Endpoints</h3>
+      <div class="arch-links">
+        <a href="/healthz" target="_blank" rel="noopener" class="meta-link">/healthz</a>
+        <a href="/readyz" target="_blank" rel="noopener" class="meta-link">/readyz</a>
+        <a href="/metrics" target="_blank" rel="noopener" class="meta-link">/metrics</a>
+        <a href="/api/v1/overview?range=24h" target="_blank" rel="noopener" class="meta-link">/api/v1/overview</a>
+        <a href="#" target="_blank" rel="noopener" class="meta-link hidden" id="archGithubLink">GitHub Repo</a>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Delete Confirmation Modal -->
+  <div class="modal-backdrop hidden" id="deleteModalBackdrop" role="dialog" aria-modal="true" aria-labelledby="deleteModalTitle">
+    <div class="modal-card">
+      <h3 id="deleteModalTitle">Delete short link?</h3>
+      <p class="modal-text">
+        This permanently removes <strong class="mono" id="deleteModalCode"></strong> and its click analytics history.
+      </p>
+      <p class="modal-url mono" id="deleteModalURL"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary btn-sm" id="cancelDeleteBtn">Cancel</button>
+        <button type="button" class="btn btn-danger btn-sm" id="confirmDeleteBtn">Delete Link</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notification -->
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
 
   <footer class="container site-footer">
-    <span>SnipScale · Go 1.24 · Redis Lua · PostgreSQL 16 · GitHub Actions CI/CD</span>
+    <div class="footer-left">
+      <span id="footerStack">SnipScale · Go 1.24 · Docker · GitHub Actions CI/CD</span>
+      <button type="button" class="footer-link-btn" id="openArchFooterBtn">Architecture</button>
+      <a href="/metrics" target="_blank" rel="noopener" class="footer-link">Metrics</a>
+      <a href="#" target="_blank" rel="noopener" class="footer-link hidden" id="footerGithubLink">Source Code</a>
+    </div>
     <span class="mono" id="uptimeText">Uptime —</span>
   </footer>
 

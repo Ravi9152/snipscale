@@ -51,11 +51,15 @@ type Config struct {
 	IPHashSalt             string
 
 	// Security & Shortener
-	FeistelSecret   uint64
-	MaxURLLength    int
-	AllowPrivateIPs bool
-	CORSOrigins     []string
-	RedirectCode    int // 302 (recommended for analytics accuracy) or 301
+	FeistelSecret    uint64
+	MaxURLLength     int
+	AllowPrivateIPs  bool
+	ProtectDemoLinks bool
+	SeedDemoData     bool
+	GitHubURL        string
+	AuthorName       string
+	CORSOrigins      []string
+	RedirectCode     int // 302 (recommended for analytics accuracy) or 301
 }
 
 // Load parses environment variables with production-safe defaults.
@@ -95,6 +99,10 @@ func Load() (*Config, error) {
 		FeistelSecret:          getUint64("FEISTEL_SECRET", 0x9E3779B97F4A7C15),
 		MaxURLLength:           getInt("MAX_URL_LENGTH", 2048),
 		AllowPrivateIPs:        getBool("ALLOW_PRIVATE_IPS", true),
+		ProtectDemoLinks:       getBool("PROTECT_DEMO_LINKS", true),
+		SeedDemoData:           getBool("SEED_DEMO_DATA", false),
+		GitHubURL:              getEnv("GITHUB_URL", ""),
+		AuthorName:             getEnv("AUTHOR_NAME", ""),
 		CORSOrigins:            splitCSV(getEnv("CORS_ORIGINS", "*")),
 		RedirectCode:           getInt("REDIRECT_STATUS_CODE", 302),
 	}

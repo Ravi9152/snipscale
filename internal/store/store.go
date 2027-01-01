@@ -18,6 +18,7 @@ type Link struct {
 	ShortCode   string     `json:"short_code"`
 	OriginalURL string     `json:"original_url"`
 	IsCustom    bool       `json:"is_custom"`
+	IsDemo      bool       `json:"is_demo,omitempty"`
 	ClickCount  int64      `json:"click_count"`
 	CreatedAt   time.Time  `json:"created_at"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`

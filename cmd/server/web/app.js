@@ -1,6 +1,8 @@
 (() => {
   'use strict';
 
+  const CLEARED_KEY = 'snipscale_feed_cleared_at';
+
   const state = {
     range: '24h',
     tab: 'devices',
@@ -10,7 +12,13 @@
     probeWindowSec: 15,
     searchTimer: null,
     feedCount: 0,
+    feedClearedAt: Number(sessionStorage.getItem(CLEARED_KEY) || 0),
     eventSource: null,
+    rlEpoch: 0,
+    rlBusy: false,
+    rlResetTimer: null,
+    activeDrawerCode: null,
+    pendingDelete: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -59,7 +67,7 @@
     el.textContent = msg;
     el.classList.remove('hidden');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add('hidden'), 2400);
+    toastTimer = setTimeout(() => el.classList.add('hidden'), 2600);
   }
 
   async function copyText(text) {
@@ -77,6 +85,39 @@
     }
   }
 
+  // ---- Runtime Mode & Honest Labels ----
+  function applyRuntimeLabels(data) {
+    const db = data.storage_backend === 'firestore' ? 'Firestore Enterprise' : 'PostgreSQL 16';
+    const isMem = data.cache_backend === 'memory';
+    const cacheName = isMem ? 'In-Memory' : 'Redis 7';
+    const rlName = isMem ? 'In-memory sliding-window log' : 'Atomic Redis Lua sliding-window';
+
+    $('backendModeBadge').textContent = `Live mode: ${db} · ${cacheName} (${isMem ? 'single-instance' : 'distributed'})`;
+    $('demoSeedBadge').classList.toggle('hidden', !data.demo_seed_active);
+    $('kpiCacheLabel').textContent = isMem ? 'In-Memory Cache Hit Rate' : 'Redis Cache Hit Rate';
+    $('chartSubLabel').innerHTML = data.demo_seed_active
+      ? `Aggregated from ${db} <code>click_events</code> · includes seeded demo baseline`
+      : `Aggregated from ${db} <code>click_events</code>`;
+    $('footerStack').textContent = data.author_name
+      ? `SnipScale by ${data.author_name} · Go 1.24 · ${db} · ${cacheName}`
+      : `SnipScale · Go 1.24 · ${db} · ${cacheName}`;
+
+    $('rlSubDesc').innerHTML = `${rlName} limiter. Demo quota: <strong id="rlQuotaSpec">${state.probeLimit} req / ${state.probeWindowSec}s</strong>.`;
+
+    $('archRuntimeCallout').innerHTML = isMem
+      ? `<strong>Active Deployment:</strong> Running on zero-billing Cloud Run Starter Tier using <strong>${db}</strong> for durable storage and <strong>In-Memory</strong> cache-aside + sliding-window rate limiting (single instance). Full <strong>PostgreSQL 16 + Redis 7 Lua</strong> mode runs via <code>docker compose up --build -d</code>.`
+      : `<strong>Active Deployment:</strong> Running full multi-replica architecture with <strong>${db}</strong> persistence and <strong>Redis 7 Lua</strong> atomic sliding-window rate limiting.`;
+
+    // Show optional GitHub link only when configured (never emit a dead link).
+    if (data.github_url && /^https?:\/\//i.test(data.github_url)) {
+      ['githubLink', 'archGithubLink', 'footerGithubLink'].forEach((id) => {
+        const a = $(id);
+        a.href = data.github_url;
+        a.classList.remove('hidden');
+      });
+    }
+  }
+
   // ---- Overview & Charts ----
   async function loadOverview() {
     try {
@@ -88,19 +129,24 @@
       if (data.rate_policies && data.rate_policies.burst_probe) {
         state.probeLimit = data.rate_policies.burst_probe.limit;
         state.probeWindowSec = data.rate_policies.burst_probe.window_seconds;
-        $('rlQuotaSpec').textContent = `${state.probeLimit} req / ${state.probeWindowSec}s`;
       }
 
+      applyRuntimeLabels(data);
       renderKPIs(data);
       renderSeriesChart($('mainChart'), data.series || [], state.range, true);
       renderBreakdown();
       $('uptimeText').textContent = `Uptime ${fmtUptime(data.uptime_seconds)}`;
 
-      // Seed feed once if empty
-      if (state.feedCount === 0 && Array.isArray(data.recent_clicks) && data.recent_clicks.length > 0) {
+      // Populate feed only with clicks newer than any user Clear action.
+      if (state.feedCount === 0 && Array.isArray(data.recent_clicks)) {
+        const fresh = data.recent_clicks.filter((c) => new Date(c.clicked_at).getTime() > state.feedClearedAt);
         const list = $('liveFeedList');
-        list.innerHTML = '';
-        data.recent_clicks.slice(0, 14).forEach((ev) => appendFeedItem(ev, false));
+        if (fresh.length > 0) {
+          list.innerHTML = '';
+          fresh.slice(0, 14).forEach((ev) => appendFeedItem(ev, false));
+        } else if (state.feedClearedAt > 0) {
+          list.innerHTML = `<li class="feed-empty">Feed cleared. Waiting for new live clicks…</li>`;
+        }
       }
     } catch (err) {
       console.error(err);
@@ -110,24 +156,28 @@
   function renderKPIs(data) {
     const rt = data.runtime || {};
     $('kpiClicks').textContent = fmtNum(data.total_clicks);
-    $('kpiUnique').textContent = `${fmtNum(data.unique_visitors)} unique visitors (${data.range})`;
+    $('kpiUnique').textContent = data.demo_seed_active
+      ? `${fmtNum(data.unique_visitors)} unique (${data.range}) · seeded baseline`
+      : `${fmtNum(data.unique_visitors)} unique visitors (${data.range})`;
     $('kpiLinks').textContent = fmtNum(data.total_links);
 
     const hits = Number(rt.cache_hits || 0) + Number(rt.cache_negative_hits || 0);
     const misses = Number(rt.cache_misses || 0);
     if (hits + misses > 0) {
       $('kpiCacheHit').textContent = `${Number(rt.cache_hit_ratio || 0).toFixed(1)}%`;
-      $('kpiCacheFoot').textContent = `${fmtNum(hits)} hits · ${fmtNum(misses)} misses`;
+      $('kpiCacheFoot').textContent = `${fmtNum(hits)} live hits · ${fmtNum(misses)} misses (since boot)`;
     } else {
-      // Fallback to historical click cache ratio if app just restarted
       const clicks = data.recent_clicks || [];
       const h = clicks.filter((c) => c.cache_hit).length;
       const pct = clicks.length > 0 ? (h / clicks.length) * 100 : 0;
       $('kpiCacheHit').textContent = `${pct.toFixed(1)}%`;
-      $('kpiCacheFoot').textContent = clicks.length > 0 ? 'From recent clicks · live counter ready' : '0 hits · 0 misses';
+      $('kpiCacheFoot').textContent = clicks.length > 0 ? 'Historical ratio · live counter ready' : '0 hits · 0 misses';
     }
 
-    $('kpiBlocked').textContent = fmtNum(rt.rate_limit_blocked || 0);
+    const blocked = Number(rt.rate_limit_blocked || 0);
+    const blockedEl = $('kpiBlocked');
+    blockedEl.textContent = fmtNum(blocked);
+    blockedEl.classList.toggle('kpi-alert', blocked > 0);
     $('kpiLatencyFoot').textContent = `Avg latency ${Number(rt.avg_latency_ms || 0).toFixed(2)} ms`;
   }
 
@@ -258,24 +308,31 @@
       }
 
       tbody.innerHTML = items.map((l) => {
-        const badge = l.expired
+        const typeBadge = l.expired
           ? `<span class="tag tag-danger">Expired</span>`
-          : l.is_custom
-            ? `<span class="tag tag-slate">Custom</span>`
-            : `<span class="tag tag-teal">Base62</span>`;
+          : l.is_demo
+            ? `<span class="tag tag-demo">Demo</span>`
+            : l.is_custom
+              ? `<span class="tag tag-slate">Custom</span>`
+              : `<span class="tag tag-teal">Base62</span>`;
+
+        const deleteControl = l.is_demo
+          ? `<span class="protected-pill" title="Seeded showcase link is read-only on public demo">Protected</span>`
+          : `<button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" data-action="delete" data-code="${escapeHTML(l.short_code)}" data-url="${escapeHTML(l.original_url)}">Delete</button>`;
+
         return `
           <tr>
             <td>
-              <a href="${escapeHTML(l.short_url)}" target="_blank" rel="noopener" class="code-link" data-visit="${escapeHTML(l.short_code)}">/${escapeHTML(l.short_code)}</a>
+              <a href="${escapeHTML(l.short_url)}" target="_blank" rel="noopener" class="code-link">/${escapeHTML(l.short_code)}</a>
             </td>
             <td class="dest-cell" title="${escapeHTML(l.original_url)}">${escapeHTML(l.original_url)}</td>
-            <td>${badge}</td>
+            <td>${typeBadge}</td>
             <td class="num">${fmtNum(l.click_count)}</td>
             <td>
               <div class="row-actions">
                 <button type="button" class="btn btn-ghost btn-sm" data-action="copy" data-url="${escapeHTML(l.short_url)}">Copy</button>
                 <button type="button" class="btn btn-ghost btn-sm" data-action="stats" data-code="${escapeHTML(l.short_code)}" data-url="${escapeHTML(l.original_url)}">Stats</button>
-                <button type="button" class="btn btn-ghost btn-sm btn-danger-ghost" data-action="delete" data-code="${escapeHTML(l.short_code)}">Delete</button>
+                ${deleteControl}
               </div>
             </td>
           </tr>
@@ -283,11 +340,11 @@
       }).join('');
 
       tbody.querySelectorAll('button[data-action]').forEach((btn) => {
-        btn.addEventListener('click', async () => {
+        btn.addEventListener('click', () => {
           const { action, code, url } = btn.dataset;
           if (action === 'copy') return copyText(url);
           if (action === 'stats') return openDrawer(code, url);
-          if (action === 'delete') return deleteLink(code);
+          if (action === 'delete') return promptDelete(code, url);
         });
       });
     } catch (err) {
@@ -295,24 +352,61 @@
     }
   }
 
-  async function deleteLink(code) {
-    const res = await fetch(`/api/v1/links/${encodeURIComponent(code)}`, { method: 'DELETE' });
-    if (res.status === 204) {
-      showToast(`Deleted /${code}`);
-      loadLinks($('searchInput').value);
-      loadOverview();
-    } else {
-      showToast('Failed to delete link');
-    }
+  // ---- Delete Confirmation Modal ----
+  function promptDelete(code, url) {
+    state.pendingDelete = code;
+    $('deleteModalCode').textContent = `/${code}`;
+    $('deleteModalURL').textContent = url;
+    $('deleteModalBackdrop').classList.remove('hidden');
   }
 
-  // ---- Per-link Drawer ----
+  function closeDeleteModal() {
+    state.pendingDelete = null;
+    $('deleteModalBackdrop').classList.add('hidden');
+  }
+
+  $('cancelDeleteBtn').addEventListener('click', closeDeleteModal);
+  $('deleteModalBackdrop').addEventListener('click', (e) => {
+    if (e.target === $('deleteModalBackdrop')) closeDeleteModal();
+  });
+
+  $('confirmDeleteBtn').addEventListener('click', async () => {
+    const code = state.pendingDelete;
+    if (!code) return;
+    const btn = $('confirmDeleteBtn');
+    btn.disabled = true;
+    try {
+      const res = await fetch(`/api/v1/links/${encodeURIComponent(code)}`, { method: 'DELETE' });
+      if (res.status === 204) {
+        showToast(`Deleted /${code}`);
+        closeDeleteModal();
+        loadLinks($('searchInput').value);
+        loadOverview();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.error || 'Could not delete link');
+        closeDeleteModal();
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // ---- Per-link Drawer (stale-safe) ----
   async function openDrawer(code, destURL) {
+    state.activeDrawerCode = code;
+    closeArchDrawer();
+
+    // Immediately clear prior link's chart & stats so stale data never flashes.
     $('drawerTitle').textContent = `/${code}`;
     $('drawerURL').textContent = destURL;
-    $('drawerClicks').textContent = '…';
-    $('drawerUnique').textContent = '…';
-    $('drawerCache').textContent = '…';
+    $('drawerClicks').textContent = '—';
+    $('drawerUnique').textContent = '—';
+    $('drawerCache').textContent = '—';
+    $('drawerChart').innerHTML = `<text x="210" y="74" text-anchor="middle" fill="#64748b" font-size="12.5">Loading analytics…</text>`;
+    $('drawerReferrers').innerHTML = `<li class="drawer-placeholder">Loading…</li>`;
+    $('drawerDevices').innerHTML = `<li class="drawer-placeholder">Loading…</li>`;
+
     $('drawerBackdrop').classList.remove('hidden');
     $('analyticsDrawer').classList.remove('hidden');
 
@@ -320,6 +414,8 @@
       const res = await fetch(`/api/v1/links/${encodeURIComponent(code)}/analytics?range=24h`);
       if (!res.ok) throw new Error('drawer fetch failed');
       const data = await res.json();
+      if (state.activeDrawerCode !== code) return; // Ignore stale response
+
       $('drawerClicks').textContent = fmtNum(data.total_clicks);
       $('drawerUnique').textContent = fmtNum(data.unique_visitors);
       $('drawerCache').textContent = `${Number(data.cache_hit_pct || 0).toFixed(0)}%`;
@@ -327,14 +423,47 @@
       renderBarList($('drawerReferrers'), data.referrers || []);
       renderBarList($('drawerDevices'), data.devices || []);
     } catch {
-      showToast('Could not load link analytics');
+      if (state.activeDrawerCode === code) {
+        showToast('Could not load link analytics');
+      }
     }
   }
 
   function closeDrawer() {
+    state.activeDrawerCode = null;
     $('drawerBackdrop').classList.add('hidden');
     $('analyticsDrawer').classList.add('hidden');
   }
+
+  // ---- Architecture Drawer ----
+  function openArchDrawer() {
+    closeDrawer();
+    closeMobileNav();
+    $('archBackdrop').classList.remove('hidden');
+    $('archDrawer').classList.remove('hidden');
+  }
+
+  function closeArchDrawer() {
+    $('archBackdrop').classList.add('hidden');
+    $('archDrawer').classList.add('hidden');
+  }
+
+  // ---- Mobile Nav ----
+  function closeMobileNav() {
+    $('mobileNav').classList.add('hidden');
+    $('mobileMenuBtn').setAttribute('aria-expanded', 'false');
+  }
+
+  $('mobileMenuBtn').addEventListener('click', () => {
+    const nav = $('mobileNav');
+    const willOpen = nav.classList.contains('hidden');
+    nav.classList.toggle('hidden', !willOpen);
+    $('mobileMenuBtn').setAttribute('aria-expanded', String(willOpen));
+  });
+
+  document.querySelectorAll('#mobileNav a.mobile-nav-link').forEach((link) => {
+    link.addEventListener('click', closeMobileNav);
+  });
 
   // ---- Shorten Form ----
   $('shortenForm').addEventListener('submit', async (e) => {
@@ -383,7 +512,7 @@
 
       $('urlInput').value = '';
       $('aliasInput').value = '';
-      showToast('Short link created & cached in Redis');
+      showToast('Short link created & cached');
       loadLinks($('searchInput').value);
       loadOverview();
     } catch {
@@ -404,30 +533,39 @@
     if (url) window.open(url, '_blank', 'noopener');
   });
 
-  // ---- Rate Limiter Lab ----
+  // ---- Rate Limiter Lab (race-safe meter + true parallel burst) ----
+  function setRLMeter(used, limit) {
+    const lim = Number(limit || state.probeLimit || 10);
+    const u = Math.max(0, Math.min(lim, Number(used || 0)));
+    const pct = Math.round((u / lim) * 100);
+    const fill = $('rlMeterFill');
+    fill.style.width = `${pct}%`;
+    fill.classList.toggle('full', u >= lim);
+    $('rlMeterText').textContent = `${u} / ${lim} used`;
+  }
+
   async function refreshRLStatus() {
+    if (state.rlBusy) return;
+    const myEpoch = state.rlEpoch;
     try {
       const res = await fetch('/api/v1/ratelimit/status', {
         headers: { 'X-Demo-Client': state.demoClientId },
       });
       if (!res.ok) return;
       const data = await res.json();
+      // Drop stale poll response if a Reset or Burst happened while in flight.
+      if (myEpoch !== state.rlEpoch || state.rlBusy) return;
       const probe = data.burst_probe;
       if (probe && probe.limit) {
         state.probeLimit = probe.limit;
-        const used = Math.min(probe.limit, probe.current || 0);
-        const pct = Math.min(100, Math.round((used / probe.limit) * 100));
-        const fill = $('rlMeterFill');
-        fill.style.width = `${pct}%`;
-        fill.classList.toggle('full', used >= probe.limit);
-        $('rlMeterText').textContent = `${used} / ${probe.limit} used`;
+        setRLMeter(probe.current || 0, probe.limit);
       }
     } catch {
       // ignore transient errors
     }
   }
 
-  async function sendProbe() {
+  async function sendProbe(index) {
     const t0 = performance.now();
     const res = await fetch('/api/v1/ratelimit/probe', {
       method: 'POST',
@@ -436,71 +574,125 @@
     const ms = Math.round(performance.now() - t0);
     let body = {};
     try { body = await res.json(); } catch {}
+    const lim = Number(res.headers.get('X-RateLimit-Limit') || state.probeLimit);
+    const remHeader = res.headers.get('X-RateLimit-Remaining');
+    const rem = remHeader !== null ? Number(remHeader) : (res.status === 429 ? 0 : null);
     return {
+      index,
       status: res.status,
       ms,
-      remaining: res.headers.get('X-RateLimit-Remaining'),
-      retryAfter: res.headers.get('Retry-After') || body.retry_after_seconds,
+      limit: lim,
+      remaining: rem,
+      used: rem !== null ? lim - rem : null,
+      retryAfter: Number(res.headers.get('Retry-After') || body.retry_after_seconds || 0),
     };
   }
 
-  function appendRLCell(result) {
-    const wrap = $('rlCells');
-    if (wrap.querySelector('.rl-empty')) wrap.innerHTML = '';
+  function renderRLCell(result) {
     const cell = document.createElement('div');
     const ok = result.status === 200;
     cell.className = `rl-cell ${ok ? 'ok' : 'blocked'}`;
     cell.title = ok
-      ? `HTTP 200 · Remaining: ${result.remaining} · ${result.ms}ms`
-      : `HTTP 429 Throttled · Retry-After: ${result.retryAfter || 1}s · ${result.ms}ms`;
-    cell.innerHTML = `<span>${result.status}</span><small>${ok ? result.ms + 'ms' : 'retry ' + (result.retryAfter || 1) + 's'}</small>`;
-    wrap.appendChild(cell);
-    while (wrap.children.length > 30) wrap.removeChild(wrap.firstChild);
+      ? `Req #${result.index}: HTTP 200 · Remaining: ${result.remaining} · ${result.ms}ms`
+      : `Req #${result.index}: HTTP 429 Throttled · Retry-After: ${result.retryAfter || 1}s · ${result.ms}ms`;
+    cell.innerHTML = `<span>#${String(result.index).padStart(2, '0')} · ${result.status}</span><small>${ok ? result.ms + 'ms' : 'retry ' + (result.retryAfter || 1) + 's'}</small>`;
+    return cell;
+  }
+
+  function scheduleWindowRefresh(seconds) {
+    clearTimeout(state.rlResetTimer);
+    if (seconds > 0) {
+      state.rlResetTimer = setTimeout(refreshRLStatus, (seconds + 1) * 1000);
+    }
   }
 
   $('rlSingleBtn').addEventListener('click', async () => {
-    const r = await sendProbe();
-    appendRLCell(r);
-    await refreshRLStatus();
-    loadOverview();
+    state.rlBusy = true;
+    state.rlEpoch++;
+    try {
+      const wrap = $('rlCells');
+      if (wrap.querySelector('.rl-empty')) wrap.innerHTML = '';
+      const nextIdx = wrap.children.length + 1;
+      const r = await sendProbe(nextIdx);
+      wrap.appendChild(renderRLCell(r));
+      while (wrap.children.length > 30) wrap.removeChild(wrap.firstChild);
+
+      // Update quota bar synchronously from response headers (zero lag).
+      if (r.used !== null) setRLMeter(r.used, r.limit);
+      if (r.status === 429) scheduleWindowRefresh(r.retryAfter);
+      loadOverview();
+    } finally {
+      state.rlBusy = false;
+    }
   });
 
   $('rlBurstBtn').addEventListener('click', async () => {
     const btn = $('rlBurstBtn');
+    const singleBtn = $('rlSingleBtn');
     btn.disabled = true;
-    $('rlCells').innerHTML = '';
-    let allowed = 0;
-    let blocked = 0;
-    let maxRetry = 0;
+    singleBtn.disabled = true;
+    state.rlBusy = true;
+    state.rlEpoch++;
 
-    // Sequential rapid burst shows deterministic sliding-window cutoff cleanly
-    for (let i = 0; i < 15; i++) {
-      const r = await sendProbe();
-      appendRLCell(r);
-      if (r.status === 200) allowed++;
-      if (r.status === 429) {
-        blocked++;
-        maxRetry = Math.max(maxRetry, Number(r.retryAfter || 1));
-      }
+    const wrap = $('rlCells');
+    wrap.innerHTML = `<span class="rl-empty">Firing 15 parallel requests simultaneously…</span>`;
+    const t0 = performance.now();
+
+    try {
+      // True concurrent burst proves atomic thread/Lua rate limiting with zero client throttle.
+      const tasks = Array.from({ length: 15 }, (_, i) => sendProbe(i + 1));
+      const settled = await Promise.allSettled(tasks);
+      const totalMS = Math.round(performance.now() - t0);
+
+      wrap.innerHTML = '';
+      let allowed = 0;
+      let blocked = 0;
+      let maxRetry = 0;
+      let peakUsed = 0;
+      let lim = state.probeLimit;
+
+      settled.forEach((item) => {
+        if (item.status !== 'fulfilled') return;
+        const r = item.value;
+        wrap.appendChild(renderRLCell(r));
+        lim = r.limit || lim;
+        if (r.used !== null) peakUsed = Math.max(peakUsed, r.used);
+        if (r.status === 200) allowed++;
+        if (r.status === 429) {
+          blocked++;
+          maxRetry = Math.max(maxRetry, r.retryAfter || 1);
+        }
+      });
+
+      setRLMeter(peakUsed, lim);
+      const sum = $('rlSummary');
+      sum.innerHTML = `Parallel burst complete in <strong>${totalMS} ms</strong>: <strong>${allowed} allowed (200)</strong>, <strong style="color:var(--danger)">${blocked} throttled (429)</strong>${blocked ? ` · <code>Retry-After: ${maxRetry}s</code>` : ''}.`;
+      sum.classList.remove('hidden');
+      if (blocked > 0) scheduleWindowRefresh(maxRetry);
+      loadOverview();
+    } finally {
+      state.rlBusy = false;
+      btn.disabled = false;
+      singleBtn.disabled = false;
     }
-
-    const sum = $('rlSummary');
-    sum.innerHTML = `Burst complete: <strong>${allowed} allowed (200)</strong>, <strong style="color:var(--danger)">${blocked} throttled (429)</strong>${blocked ? ` · <code>Retry-After: ${maxRetry}s</code>` : ''}.`;
-    sum.classList.remove('hidden');
-    await refreshRLStatus();
-    loadOverview();
-    btn.disabled = false;
   });
 
   $('rlResetBtn').addEventListener('click', async () => {
-    await fetch('/api/v1/ratelimit/reset', {
-      method: 'POST',
-      headers: { 'X-Demo-Client': state.demoClientId },
-    });
-    $('rlCells').innerHTML = `<span class="rl-empty">Window cleared. Run another burst to test Redis sliding-window throttling.</span>`;
-    $('rlSummary').classList.add('hidden');
-    refreshRLStatus();
-    showToast('Rate-limit window reset');
+    clearTimeout(state.rlResetTimer);
+    state.rlBusy = true;
+    state.rlEpoch++; // Invalidate any older in-flight poll immediately
+    try {
+      await fetch('/api/v1/ratelimit/reset', {
+        method: 'POST',
+        headers: { 'X-Demo-Client': state.demoClientId },
+      });
+      setRLMeter(0, state.probeLimit);
+      $('rlCells').innerHTML = `<span class="rl-empty">Window cleared. Run another parallel burst to test sliding-window throttling.</span>`;
+      $('rlSummary').classList.add('hidden');
+      showToast('Rate-limit window reset');
+    } finally {
+      state.rlBusy = false;
+    }
   });
 
   // ---- Live SSE Feed ----
@@ -548,7 +740,6 @@
       try {
         const ev = JSON.parse(e.data);
         appendFeedItem(ev, true);
-        // Refresh counters briefly after click flush
         setTimeout(() => {
           loadOverview();
           loadLinks($('searchInput').value);
@@ -563,7 +754,9 @@
   }
 
   $('clearFeedBtn').addEventListener('click', () => {
-    $('liveFeedList').innerHTML = `<li class="feed-empty">Feed cleared. Waiting for live clicks…</li>`;
+    state.feedClearedAt = Date.now();
+    sessionStorage.setItem(CLEARED_KEY, String(state.feedClearedAt));
+    $('liveFeedList').innerHTML = `<li class="feed-empty">Feed cleared. Waiting for new live clicks…</li>`;
     state.feedCount = 0;
   });
 
@@ -597,8 +790,20 @@
 
   $('closeDrawerBtn').addEventListener('click', closeDrawer);
   $('drawerBackdrop').addEventListener('click', closeDrawer);
+
+  ['openArchBtn', 'openArchHeroBtn', 'openArchMobileBtn', 'openArchFooterBtn'].forEach((id) => {
+    $(id).addEventListener('click', openArchDrawer);
+  });
+  $('closeArchBtn').addEventListener('click', closeArchDrawer);
+  $('archBackdrop').addEventListener('click', closeArchDrawer);
+
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') closeDrawer();
+    if (e.key === 'Escape') {
+      closeDrawer();
+      closeArchDrawer();
+      closeDeleteModal();
+      closeMobileNav();
+    }
   });
 
   // Initial boot

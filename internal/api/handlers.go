@@ -269,6 +269,7 @@ func (s *Server) HandleListLinks(w http.ResponseWriter, r *http.Request) {
 		offset = 0
 	}
 
+	// Check demo protection before mutating links.
 	links, total, err := s.repo.ListLinks(r.Context(), q, limit, offset)
 	if err != nil {
 		s.logger.Error("list links failed", "err", err)
@@ -277,6 +278,7 @@ func (s *Server) HandleListLinks(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range links {
 		links[i].ShortURL = s.buildShortURL(r, links[i].ShortCode)
+		links[i].IsDemo = s.isDemoLink(&links[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"items":  links,
@@ -299,12 +301,29 @@ func (s *Server) HandleGetLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	link.ShortURL = s.buildShortURL(r, link.ShortCode)
+	link.IsDemo = s.isDemoLink(link)
 	writeJSON(w, http.StatusOK, link)
 }
 
-// HandleDeleteLink deletes a short link from PostgreSQL and invalidates Redis.
+// HandleDeleteLink deletes a short link from the active store and invalidates cache.
+// Seeded showcase links are protected when PROTECT_DEMO_LINKS=true.
 func (s *Server) HandleDeleteLink(w http.ResponseWriter, r *http.Request) {
 	code := r.PathValue("code")
+	if s.cfg.ProtectDemoLinks {
+		existing, err := s.repo.GetLink(r.Context(), code)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "link not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "failed to inspect link")
+			return
+		}
+		if s.isDemoLink(existing) {
+			writeError(w, http.StatusForbidden, "seeded showcase links are read-only on this public demo")
+			return
+		}
+	}
 	if err := s.repo.DeleteLink(r.Context(), code); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "link not found")
@@ -348,20 +367,28 @@ func (s *Server) HandleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range overview.TopLinks {
 		overview.TopLinks[i].ShortURL = s.buildShortURL(r, overview.TopLinks[i].ShortCode)
+		overview.TopLinks[i].IsDemo = s.isDemoLink(&overview.TopLinks[i])
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"range":           normalizeRange(rng),
-		"total_links":     overview.TotalLinks,
-		"total_clicks":    overview.TotalClicks,
-		"unique_visitors": overview.UniqueVisitors,
-		"top_links":       overview.TopLinks,
-		"series":          overview.Series,
-		"devices":         overview.Devices,
-		"browsers":        overview.Browsers,
-		"referrers":       overview.Referrers,
-		"recent_clicks":   overview.RecentClicks,
-		"runtime":         s.metrics.Snapshot(),
-		"uptime_seconds":  int64(time.Since(s.startTime).Seconds()),
+		"range":              normalizeRange(rng),
+		"total_links":        overview.TotalLinks,
+		"total_clicks":       overview.TotalClicks,
+		"unique_visitors":    overview.UniqueVisitors,
+		"top_links":          overview.TopLinks,
+		"series":             overview.Series,
+		"devices":            overview.Devices,
+		"browsers":           overview.Browsers,
+		"referrers":          overview.Referrers,
+		"recent_clicks":      overview.RecentClicks,
+		"runtime":            s.metrics.Snapshot(),
+		"uptime_seconds":     int64(time.Since(s.startTime).Seconds()),
+		"storage_backend":    s.cfg.StorageBackend,
+		"cache_backend":      s.cfg.CacheBackend,
+		"demo_seed_active":   s.cfg.SeedDemoData,
+		"protect_demo_links": s.cfg.ProtectDemoLinks,
+		"github_url":         s.cfg.GitHubURL,
+		"author_name":        s.cfg.AuthorName,
+		"environment":        s.cfg.Environment,
 		"rate_policies": map[string]any{
 			"create_link": map[string]any{
 				"limit":          s.writePolicy.Limit,
@@ -579,4 +606,36 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+var demoSeedCodes = map[string]struct{}{
+	"redis-gh": {},
+	"go-guide": {},
+	"pg-index": {},
+}
+
+var demoSeedURLs = map[string]struct{}{
+	"https://github.com/redis/redis":                       {},
+	"https://go.dev/doc/effective_go":                      {},
+	"https://www.postgresql.org/docs/current/indexes.html": {},
+	"https://docs.github.com/en/actions":                   {},
+	"https://kubernetes.io/docs/concepts/overview/":        {},
+}
+
+func (s *Server) isDemoLink(link *store.Link) bool {
+	if link == nil {
+		return false
+	}
+	if link.IsDemo {
+		return true
+	}
+	if _, ok := demoSeedCodes[link.ShortCode]; ok {
+		return true
+	}
+	if s.cfg.SeedDemoData {
+		if _, ok := demoSeedURLs[link.OriginalURL]; ok {
+			return true
+		}
+	}
+	return false
 }

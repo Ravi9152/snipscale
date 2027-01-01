@@ -234,3 +234,61 @@ func TestCreateRedirectDeleteLifecycle(t *testing.T) {
 		t.Fatalf("metrics output missing custom counters")
 	}
 }
+
+func TestProtectedDemoLinkDeleteForbidden(t *testing.T) {
+	cfg := &config.Config{
+		BaseURL:             "http://localhost:8080",
+		Environment:         "production",
+		RateLimitEnabled:    false,
+		WriteRateLimit:      15,
+		WriteRateWindow:     time.Minute,
+		RedirectRateLimit:   120,
+		RedirectRateWindow:  time.Minute,
+		AnalyticsRateLimit:  60,
+		AnalyticsRateWindow: time.Minute,
+		MaxURLLength:        2048,
+		AllowPrivateIPs:     false,
+		ProtectDemoLinks:    true,
+		SeedDemoData:        true,
+		CORSOrigins:         []string{"*"},
+		RedirectCode:        http.StatusFound,
+	}
+	repo := newMemStore()
+	reg := metrics.NewRegistry()
+	codec := base62.NewCodec(0x123456789ABCDEF0)
+	broker := analytics.NewBroker()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	srv := NewServer(cfg, repo, nil, codec, nil, nil, nil, broker, reg, logger)
+	static := fstest.MapFS{"index.html": &fstest.MapFile{Data: []byte("<html>ok</html>")}}
+	handler := srv.Router(static)
+
+	// Create protected showcase link
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewBufferString(`{"url":"https://github.com/redis/redis","custom_alias":"redis-gh"}`))
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create demo link status=%d", w.Code)
+	}
+
+	// Attempt to delete protected demo link -> must return 403 Forbidden
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/links/redis-gh", nil)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for protected demo link delete, got %d (%s)", w.Code, w.Body.String())
+	}
+
+	// Create non-demo user link -> delete succeeds with 204
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/links", bytes.NewBufferString(`{"url":"https://example.com","custom_alias":"user-link"}`))
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create user link status=%d", w.Code)
+	}
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/links/user-link", nil)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for user link delete, got %d", w.Code)
+	}
+}
