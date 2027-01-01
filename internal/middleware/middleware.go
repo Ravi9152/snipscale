@@ -156,12 +156,12 @@ func Logger(logger *slog.Logger, reg *metrics.Registry) func(http.Handler) http.
 
 			dur := time.Since(start)
 			// Skip noisy probes and long-lived SSE streams from latency averages.
-			if r.URL.Path != "/api/v1/events" && r.URL.Path != "/healthz" && r.URL.Path != "/metrics" && r.URL.Path != "/readyz" {
+			if r.URL.Path != "/api/v1/events" && r.URL.Path != "/healthz" && r.URL.Path != "/livez" && r.URL.Path != "/metrics" && r.URL.Path != "/readyz" {
 				reg.RecordHTTP(rec.status, uint64(dur.Microseconds()))
 			}
 
 			// Skip noisy health checks from info logs unless failing.
-			if (r.URL.Path == "/healthz" || r.URL.Path == "/metrics") && rec.status < 400 {
+			if (r.URL.Path == "/healthz" || r.URL.Path == "/livez" || r.URL.Path == "/metrics") && rec.status < 400 {
 				return
 			}
 			// Skip SSE close logging noise only? Keep brief log for visibility.

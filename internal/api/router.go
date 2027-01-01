@@ -32,8 +32,10 @@ func (s *Server) Router(staticFS fs.FS) http.Handler {
 		)(h)
 	}
 
-	// Operational endpoints (never rate-limited so scrapers/probes stay reliable)
+	// Operational endpoints (never rate-limited so scrapers/probes stay reliable).
+	// /livez is exposed alongside /healthz because Cloud Run reserves /healthz.
 	mux.HandleFunc("GET /healthz", s.HandleHealthz)
+	mux.HandleFunc("GET /livez", s.HandleHealthz)
 	mux.HandleFunc("GET /readyz", s.HandleReadyz)
 	mux.HandleFunc("GET /metrics", s.HandleMetrics)
 

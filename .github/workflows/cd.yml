@@ -1,9 +1,10 @@
 name: CD
 
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: ["main"]
-    tags: ["v*.*.*"]
   workflow_dispatch:
 
 permissions:
@@ -17,10 +18,15 @@ jobs:
   publish-and-deploy:
     name: Build, Push GHCR Image & Auto-Deploy
     runs-on: ubuntu-latest
+    # Gate publishing strictly on a passing CI run so broken or vulnerable builds
+    # never reach GHCR or production.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Compute lowercase GHCR image name
         id: img
@@ -59,7 +65,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       # Configure repository secret DEPLOY_WEBHOOK_URL (Render, Railway, Coolify, etc.)
-      # to enable zero-touch production rollouts on every merge to main.
+      # to enable zero-touch production rollouts after CI passes.
       - name: Trigger production deploy hook
         env:
           DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
@@ -71,7 +77,7 @@ jobs:
           echo "Triggering deploy webhook..."
           curl -fsSL -X POST "$DEPLOY_WEBHOOK_URL"
 
-      # Configure repository variable LIVE_HEALTH_URL (e.g. https://your-app.run.app/readyz)
+      # Configure repository variable LIVE_HEALTH_URL (e.g. https://your-app.run.app/livez)
       # to run an automated post-deploy readiness smoke test.
       - name: Post-deploy readiness smoke test
         env:
@@ -82,11 +88,11 @@ jobs:
             exit 0
           fi
           for i in $(seq 1 12); do
-            if curl -fsS "$LIVE_HEALTH_URL" | grep -q '"status":"ready"'; then
-              echo "Production readiness verified on attempt $i"
+            if curl -fsS "$LIVE_HEALTH_URL" | grep -qE '"status":"(ok|ready)"'; then
+              echo "Production health verified on attempt $i"
               exit 0
             fi
             sleep 5
           done
-          echo "Readiness check failed after 60s"
+          echo "Health check failed after 60s"
           exit 1

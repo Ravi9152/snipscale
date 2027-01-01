@@ -4,7 +4,19 @@
 
 > **Live Demo:** [https://snipscale-2e5s3ywq4a-as.a.run.app](https://snipscale-2e5s3ywq4a-as.a.run.app) *(Google Cloud Run Starter Tier: `STORAGE_BACKEND=firestore` + `CACHE_BACKEND=memory`, single instance; seeded baseline demo data is clearly labeled)*
 
-Production-style URL shortening and traffic-control platform engineered in **Go 1.24**, **Redis 7**, **PostgreSQL 16**, **Firestore Enterprise**, and **GitHub Actions CI/CD**. Designed to demonstrate real-world High-Level Design (HLD), concurrency safety, caching resilience, API security, and automated DevOps pipelines.
+Production-style URL shortening and traffic-control platform engineered in **Go 1.25**, **Redis 7**, **PostgreSQL 16**, **Firestore Enterprise**, and **GitHub Actions CI/CD**. Designed to demonstrate real-world High-Level Design (HLD), concurrency safety, caching resilience, API security, and automated DevOps pipelines.
+
+---
+
+## Screenshots
+
+| Analytics Dashboard (Desktop) | Live Cloud Run Mobile View (390px) |
+| :---: | :---: |
+| ![SnipScale Analytics Dashboard](docs/images/dashboard-desktop.png) | ![SnipScale Mobile View](docs/images/dashboard-mobile.png) |
+
+**Sliding-Window Rate Limiter Lab — Live `HTTP 200 → 429` Burst Proof**
+
+![SnipScale Rate Limiter Burst Test](docs/images/rate-limiter-burst.png)
 
 ---
 
