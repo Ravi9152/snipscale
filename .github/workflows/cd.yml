@@ -12,7 +12,6 @@ permissions:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
 
 jobs:
   publish-and-deploy:
@@ -22,6 +21,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR image name
+        id: img
+        run: |
+          echo "name=$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -37,7 +41,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: ${{ env.REGISTRY }}/${{ steps.img.outputs.name }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -57,20 +61,26 @@ jobs:
       # Configure repository secret DEPLOY_WEBHOOK_URL (Render, Railway, Coolify, etc.)
       # to enable zero-touch production rollouts on every merge to main.
       - name: Trigger production deploy hook
-        if: ${{ secrets.DEPLOY_WEBHOOK_URL != '' }}
         env:
           DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
         run: |
+          if [ -z "$DEPLOY_WEBHOOK_URL" ]; then
+            echo "DEPLOY_WEBHOOK_URL secret not set — skipping webhook trigger."
+            exit 0
+          fi
           echo "Triggering deploy webhook..."
           curl -fsSL -X POST "$DEPLOY_WEBHOOK_URL"
 
-      # Configure repository variable LIVE_HEALTH_URL (e.g. https://your-app.onrender.com/readyz)
+      # Configure repository variable LIVE_HEALTH_URL (e.g. https://your-app.run.app/readyz)
       # to run an automated post-deploy readiness smoke test.
       - name: Post-deploy readiness smoke test
-        if: ${{ vars.LIVE_HEALTH_URL != '' }}
         env:
           LIVE_HEALTH_URL: ${{ vars.LIVE_HEALTH_URL }}
         run: |
+          if [ -z "$LIVE_HEALTH_URL" ]; then
+            echo "LIVE_HEALTH_URL variable not set — skipping post-deploy smoke test."
+            exit 0
+          fi
           for i in $(seq 1 12); do
             if curl -fsS "$LIVE_HEALTH_URL" | grep -q '"status":"ready"'; then
               echo "Production readiness verified on attempt $i"
