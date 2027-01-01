@@ -1,0 +1,82 @@
+name: CD
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  publish-and-deploy:
+    name: Build, Push GHCR Image & Auto-Deploy
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Configure repository secret DEPLOY_WEBHOOK_URL (Render, Railway, Coolify, etc.)
+      # to enable zero-touch production rollouts on every merge to main.
+      - name: Trigger production deploy hook
+        if: ${{ secrets.DEPLOY_WEBHOOK_URL != '' }}
+        env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL }}
+        run: |
+          echo "Triggering deploy webhook..."
+          curl -fsSL -X POST "$DEPLOY_WEBHOOK_URL"
+
+      # Configure repository variable LIVE_HEALTH_URL (e.g. https://your-app.onrender.com/readyz)
+      # to run an automated post-deploy readiness smoke test.
+      - name: Post-deploy readiness smoke test
+        if: ${{ vars.LIVE_HEALTH_URL != '' }}
+        env:
+          LIVE_HEALTH_URL: ${{ vars.LIVE_HEALTH_URL }}
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS "$LIVE_HEALTH_URL" | grep -q '"status":"ready"'; then
+              echo "Production readiness verified on attempt $i"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Readiness check failed after 60s"
+          exit 1
