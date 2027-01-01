@@ -205,7 +205,7 @@ func ClientIP(r *http.Request, trustProxy bool) string {
 // plus RFC-aligned X-RateLimit-* and Retry-After headers when throttled.
 func RateLimit(
 	enabled bool,
-	limiter *ratelimit.Limiter,
+	limiter ratelimit.RateLimiter,
 	policy ratelimit.Policy,
 	trustProxy bool,
 	reg *metrics.Registry,

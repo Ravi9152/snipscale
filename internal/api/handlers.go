@@ -27,9 +27,9 @@ import (
 type Server struct {
 	cfg            *config.Config
 	repo           store.Repository
-	cache          *cache.LinkCache
+	cache          cache.LinkResolver
 	codec          *base62.Codec
-	limiter        *ratelimit.Limiter
+	limiter        ratelimit.RateLimiter
 	redis          *redis.Client
 	collector      *analytics.Collector
 	broker         *analytics.Broker
@@ -46,9 +46,9 @@ type Server struct {
 func NewServer(
 	cfg *config.Config,
 	repo store.Repository,
-	linkCache *cache.LinkCache,
+	linkCache cache.LinkResolver,
 	codec *base62.Codec,
-	limiter *ratelimit.Limiter,
+	limiter ratelimit.RateLimiter,
 	redisClient *redis.Client,
 	collector *analytics.Collector,
 	broker *analytics.Broker,
@@ -483,18 +483,26 @@ func (s *Server) HandleReadyz(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 
+	dbKey := s.cfg.StorageBackend
+	if dbKey == "" {
+		dbKey = "postgres"
+	}
+	cacheKey := s.cfg.CacheBackend
+	if cacheKey == "" {
+		cacheKey = "redis"
+	}
 	status := map[string]string{
-		"postgres": "ok",
-		"redis":    "ok",
+		dbKey:    "ok",
+		cacheKey: "ok",
 	}
 	code := http.StatusOK
 	if err := s.repo.Ping(ctx); err != nil {
-		status["postgres"] = err.Error()
+		status[dbKey] = err.Error()
 		code = http.StatusServiceUnavailable
 	}
 	if s.redis != nil {
 		if err := s.redis.Ping(ctx).Err(); err != nil {
-			status["redis"] = err.Error()
+			status[cacheKey] = err.Error()
 			code = http.StatusServiceUnavailable
 		}
 	}
@@ -512,8 +520,8 @@ func (s *Server) HandleMetrics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) buildShortURL(r *http.Request, code string) string {
-	// If request comes from a non-default Host (e.g., proxy/preview), prefer BaseURL only when explicit.
-	if s.cfg.BaseURL != "" && s.cfg.Environment == "production" {
+	// Respect explicit non-localhost BASE_URL in production, otherwise mirror incoming host/proto.
+	if s.cfg.BaseURL != "" && !strings.Contains(s.cfg.BaseURL, "localhost") && s.cfg.Environment == "production" {
 		return s.cfg.BaseURL + "/" + code
 	}
 	scheme := "http"

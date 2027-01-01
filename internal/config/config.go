@@ -17,12 +17,16 @@ type Config struct {
 	ShutdownTimeout time.Duration
 
 	// Data stores
-	DatabaseURL string
-	DBMaxConns  int32
-	DBMinConns  int32
-	RedisAddr   string
-	RedisPass   string
-	RedisDB     int
+	StorageBackend      string // "postgres" (default) or "firestore"
+	CacheBackend        string // "redis" (default) or "memory"
+	DatabaseURL         string
+	DBMaxConns          int32
+	DBMinConns          int32
+	FirestoreProjectID  string
+	FirestoreDatabaseID string
+	RedisAddr           string
+	RedisPass           string
+	RedisDB             int
 
 	// Caching
 	CacheTTL         time.Duration
@@ -62,9 +66,13 @@ func Load() (*Config, error) {
 		Environment:            getEnv("APP_ENV", "development"),
 		LogLevel:               getEnv("LOG_LEVEL", "info"),
 		ShutdownTimeout:        getDuration("SHUTDOWN_TIMEOUT", 10*time.Second),
+		StorageBackend:         strings.ToLower(getEnv("STORAGE_BACKEND", "postgres")),
+		CacheBackend:           strings.ToLower(getEnv("CACHE_BACKEND", "redis")),
 		DatabaseURL:            getEnv("DATABASE_URL", "postgres://snipscale:snipscale@localhost:5432/snipscale?sslmode=disable"),
 		DBMaxConns:             int32(getInt("DB_MAX_CONNS", 20)),
 		DBMinConns:             int32(getInt("DB_MIN_CONNS", 4)),
+		FirestoreProjectID:     getEnv("FIRESTORE_PROJECT_ID", ""),
+		FirestoreDatabaseID:    getEnv("FIRESTORE_DATABASE_ID", ""),
 		RedisAddr:              getEnv("REDIS_ADDR", "localhost:6379"),
 		RedisPass:              getEnv("REDIS_PASSWORD", ""),
 		RedisDB:                getInt("REDIS_DB", 0),

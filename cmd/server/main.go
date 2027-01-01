@@ -42,41 +42,64 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	// Connect PostgreSQL & run idempotent migrations.
-	pgStore, err := store.NewPostgres(ctx, cfg.DatabaseURL, cfg.DBMaxConns, cfg.DBMinConns)
-	if err != nil {
-		logger.Error("failed to initialize postgres", "err", err)
-		os.Exit(1)
-	}
-	defer pgStore.Close()
-	logger.Info("postgres connected and migrated")
-
-	// Connect Redis (cache-aside + sliding-window rate limiter).
-	redisClient := redis.NewClient(&redis.Options{
-		Addr:         cfg.RedisAddr,
-		Password:     cfg.RedisPass,
-		DB:           cfg.RedisDB,
-		DialTimeout:  5 * time.Second,
-		ReadTimeout:  2 * time.Second,
-		WriteTimeout: 2 * time.Second,
-		PoolSize:     32,
-	})
-	defer func() { _ = redisClient.Close() }()
-
-	if err := redisClient.Ping(ctx).Err(); err != nil {
-		logger.Warn("redis ping failed on startup; continuing with degraded cache/rate-limit", "err", err)
+	// Connect primary storage backend: Firestore Enterprise (Starter Tier) or PostgreSQL.
+	var repo store.Repository
+	if cfg.StorageBackend == "firestore" {
+		fsStore, fErr := store.NewFirestore(ctx, cfg.FirestoreProjectID, cfg.FirestoreDatabaseID)
+		if fErr != nil {
+			logger.Error("failed to initialize firestore", "err", fErr)
+			os.Exit(1)
+		}
+		repo = fsStore
+		logger.Info("firestore connected", "project", cfg.FirestoreProjectID, "database", cfg.FirestoreDatabaseID)
 	} else {
-		logger.Info("redis connected", "addr", cfg.RedisAddr)
+		pgStore, pErr := store.NewPostgres(ctx, cfg.DatabaseURL, cfg.DBMaxConns, cfg.DBMinConns)
+		if pErr != nil {
+			logger.Error("failed to initialize postgres", "err", pErr)
+			os.Exit(1)
+		}
+		repo = pgStore
+		logger.Info("postgres connected and migrated")
 	}
+	defer repo.Close()
 
 	reg := metrics.NewRegistry()
 	codec := base62.NewCodec(cfg.FeistelSecret)
-	linkCache := cache.NewLinkCache(redisClient, cfg.CacheTTL, cfg.NegativeCacheTTL, reg)
-	limiter := ratelimit.NewLimiter(redisClient, cfg.RateLimitFailOpen)
+
+	// Connect cache & rate limiter backend: Redis Lua (Docker/BYOP) or in-memory (single-instance Cloud Run Starter Tier).
+	var (
+		redisClient *redis.Client
+		linkCache   cache.LinkResolver
+		limiter     ratelimit.RateLimiter
+	)
+	if cfg.CacheBackend == "memory" {
+		linkCache = cache.NewMemoryCache(cfg.CacheTTL, cfg.NegativeCacheTTL, reg)
+		limiter = ratelimit.NewMemoryLimiter()
+		logger.Info("using in-memory cache-aside and sliding-window rate limiter")
+	} else {
+		redisClient = redis.NewClient(&redis.Options{
+			Addr:         cfg.RedisAddr,
+			Password:     cfg.RedisPass,
+			DB:           cfg.RedisDB,
+			DialTimeout:  5 * time.Second,
+			ReadTimeout:  2 * time.Second,
+			WriteTimeout: 2 * time.Second,
+			PoolSize:     32,
+		})
+		defer func() { _ = redisClient.Close() }()
+
+		if err := redisClient.Ping(ctx).Err(); err != nil {
+			logger.Warn("redis ping failed on startup; continuing with degraded cache/rate-limit", "err", err)
+		} else {
+			logger.Info("redis connected", "addr", cfg.RedisAddr)
+		}
+		linkCache = cache.NewLinkCache(redisClient, cfg.CacheTTL, cfg.NegativeCacheTTL, reg)
+		limiter = ratelimit.NewLimiter(redisClient, cfg.RateLimitFailOpen)
+	}
 	broker := analytics.NewBroker()
 
 	collector := analytics.NewCollector(
-		pgStore,
+		repo,
 		reg,
 		broker,
 		logger,
@@ -88,9 +111,9 @@ func main() {
 	)
 	collector.Start()
 
-	// Optional idempotent demo seed when explicitly enabled (e.g. docker-compose.yml).
+	// Optional idempotent demo seed when explicitly enabled.
 	if strings.EqualFold(os.Getenv("SEED_DEMO_DATA"), "true") {
-		if err := seedDemoData(ctx, pgStore, linkCache, codec, cfg.IPHashSalt, logger); err != nil {
+		if err := seedDemoData(ctx, repo, linkCache, codec, cfg.IPHashSalt, logger); err != nil {
 			logger.Warn("demo seed skipped/failed", "err", err)
 		}
 	}
@@ -101,7 +124,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	srv := api.NewServer(cfg, pgStore, linkCache, codec, limiter, redisClient, collector, broker, reg, logger)
+	srv := api.NewServer(cfg, repo, linkCache, codec, limiter, redisClient, collector, broker, reg, logger)
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           srv.Router(staticFS),
@@ -159,7 +182,7 @@ func newLogger(level string) *slog.Logger {
 func seedDemoData(
 	ctx context.Context,
 	repo store.Repository,
-	linkCache *cache.LinkCache,
+	linkCache cache.LinkResolver,
 	codec *base62.Codec,
 	salt string,
 	logger *slog.Logger,
